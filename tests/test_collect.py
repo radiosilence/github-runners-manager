@@ -28,10 +28,14 @@ RUN = {"id": 9, "workflow": "CI", "event": "push", "branch": "main"}
 class FakeGitHub(collect.GitHub):
     """Answers from a dict of path to (etag, body), the way api.github.com does."""
 
-    def __init__(self, answers, seen=None):
+    def __init__(self, answers, repos=("o/r",), seen=None):
         super().__init__("token", seen or {})
         self.answers = answers
+        self.repos = list(repos)
         self.statuses = []
+
+    def repositories(self):
+        return self.repos
 
     def request(self, method, path, body=None, etag=None):
         answer = self.answers.get(path, ("empty", {"total_count": 0, "workflow_runs": [], "jobs": []}))
@@ -127,10 +131,10 @@ class Collecting(unittest.TestCase):
             jobs_path("o/r", 9): ("b", {"total_count": 1, "jobs": [job()]}),
         }
         first = FakeGitHub(answers)
-        found, unread = collect.collect(first, ["o/r"])
-        second = FakeGitHub(answers, json.loads(json.dumps(first.used)))
-        self.assertEqual(collect.collect(second, ["o/r"]), (found, unread))
-        self.assertEqual((len(found), unread, set(second.statuses)), (1, [], {304}))
+        found = collect.collect(first)
+        second = FakeGitHub(answers, seen=json.loads(json.dumps(first.used)))
+        self.assertEqual(collect.collect(second), found)
+        self.assertEqual((len(found[1]), found[2], set(second.statuses)), (1, [], {304}))
 
     def test_a_run_answering_both_questions_counts_once(self):
         answers = {
@@ -138,7 +142,19 @@ class Collecting(unittest.TestCase):
             runs_path("o/r", "in_progress"): ("a", runs(9)),
             jobs_path("o/r", 9): ("b", {"total_count": 1, "jobs": [job()]}),
         }
-        self.assertEqual(len(collect.collect(FakeGitHub(answers), ["o/r"])[0]), 1)
+        self.assertEqual(len(collect.collect(FakeGitHub(answers))[1]), 1)
+
+    def test_the_current_list_decides_and_not_the_known_one(self):
+        answers = {
+            path: ("a", body)
+            for repo, run in (("o/new", 1), ("o/gone", 2))
+            for path, body in (
+                (runs_path(repo, "queued"), runs(run)),
+                (jobs_path(repo, run), {"total_count": 1, "jobs": [job(id=run)]}),
+            )
+        }
+        repos, found, _ = collect.collect(FakeGitHub(answers, ["o/new"]), known=["o/gone"])
+        self.assertEqual((repos, [j["repo"] for j in found]), (["o/new"], ["o/new"]))
 
     def test_every_page_of_a_big_matrix(self):
         pages = [[job(id=n) for n in range(start, start + size)] for start, size in ((0, 100), (100, 30))]
@@ -147,7 +163,7 @@ class Collecting(unittest.TestCase):
             jobs_path("o/r", 9): ("b", {"total_count": 130, "jobs": pages[0]}),
             jobs_path("o/r", 9, "&page=2"): ("c", {"total_count": 130, "jobs": pages[1]}),
         }
-        self.assertEqual(len(collect.collect(FakeGitHub(answers), ["o/r"])[0]), 130)
+        self.assertEqual(len(collect.collect(FakeGitHub(answers))[1]), 130)
 
     def test_one_unreadable_repository_is_named(self):
         answers = {
@@ -155,16 +171,16 @@ class Collecting(unittest.TestCase):
             runs_path("o/r", "queued"): ("a", runs(9)),
             jobs_path("o/r", 9): ("b", {"total_count": 1, "jobs": [job()]}),
         }
-        found, unread = collect.collect(FakeGitHub(answers), ["o/bad", "o/r"])
+        _, found, unread = collect.collect(FakeGitHub(answers, ["o/bad", "o/r"]))
         self.assertEqual((len(found), unread), (1, ["o/bad"]))
 
     def test_nothing_readable_is_an_error_and_not_an_empty_list(self):
         with self.assertRaises(collect.Failure):
-            collect.collect(FakeGitHub({runs_path("o/r", "queued"): collect.Failure("offline")}), ["o/r"])
+            collect.collect(FakeGitHub({runs_path("o/r", "queued"): collect.Failure("offline")}))
 
     def test_a_rate_limit_stops_everything(self):
         with self.assertRaises(collect.Limited):
-            collect.collect(FakeGitHub({runs_path("o/r", "queued"): collect.Limited(NOW)}), ["o/r", "o/s"])
+            collect.collect(FakeGitHub({runs_path("o/r", "queued"): collect.Limited(NOW)}, ["o/r", "o/s"]))
 
 
 class RateLimits(unittest.TestCase):

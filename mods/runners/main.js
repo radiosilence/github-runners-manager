@@ -5,10 +5,9 @@
 import { View, div } from "gpui-kit";
 import { Button, ScrollHandle, h_flex, v_flex } from "gpui-base";
 import { appHome, checking, closeOverlay, exec, openOverlay, props, setShared, shared, theme, window } from "herdr";
-import { duration, groups, reason, short } from "./format.js";
+import { duration, groups, interval, reason, short } from "./format.js";
 
 const SNAPSHOT = "runners.snapshot";
-const EVERY = 30;
 // Shared state outlives the app, so an old snapshot is not shown as current.
 const STALE = 600;
 const now = () => Math.floor(Date.now() / 1000);
@@ -35,7 +34,8 @@ export default class Runners extends View {
 
   // The bar and the list share one snapshot, so whichever finds it old asks.
   poll(cx, force = false) {
-    if (this.busy || (!force && now() - Math.max(shared(SNAPSHOT)?.at ?? 0, this.failedAt ?? 0) < EVERY)) return;
+    const snap = shared(SNAPSHOT);
+    if (this.busy || (!force && now() - Math.max(snap?.at ?? 0, this.failedAt ?? 0) < interval(snap))) return;
     this.busy = true;
     cx.notify();
     cx.spawn(async (cx) => {
@@ -197,7 +197,7 @@ export default class Runners extends View {
     }
     const status = this.busy ? "Checking…" : snap ? `${snap.repos} repositories, checked ${duration(at - snap.at)} ago` : "";
     const unread = snap?.unread?.length ? `Could not read ${snap.unread.map(short).join(", ")}` : null;
-    const empty = snap ? "No active jobs." : (this.error ?? "Asking every repository. The first check takes about 20 seconds.");
+    const empty = snap ? "No active jobs." : (this.error ?? "Checking every repository…");
     return v_flex()
       .id("runners")
       .size_full()

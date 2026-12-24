@@ -21,25 +21,20 @@ from datetime import datetime
 from pathlib import Path
 
 HOST = "api.github.com"
-WORKERS = 12
-REPOS_TTL = 120
-# Pages, Dependabot and default CodeQL run without a workflow file, so a repository
-# with none is still asked for a while after a push.
-RECENT_PUSH = 14 * 86400
+# GitHub allows an account 100 concurrent requests, shared with everything else using it.
+WORKERS = 32
 # A personal account's limits: https://docs.github.com/en/actions/reference/limits
 MACOS_SLOTS = 5
 TOTAL_SLOTS = 20
 # macOS first: it is the scarce one.
 SYSTEMS = ["macOS", "Windows", "Linux", "Other"]
 
-REPOS_QUERY = """query($after: String) {
+# The 100 most recently pushed. Looking in each repository for workflow files would
+# narrow this down, and takes GitHub longer than asking all of them for their runs.
+REPOS_QUERY = """{
   viewer {
-    repositories(first: 100, after: $after, ownerAffiliations: [OWNER]) {
-      pageInfo { hasNextPage endCursor }
-      nodes {
-        nameWithOwner pushedAt isArchived
-        workflows: object(expression: "HEAD:.github/workflows") { __typename }
-      }
+    repositories(first: 100, isArchived: false, ownerAffiliations: [OWNER], orderBy: {field: PUSHED_AT, direction: DESC}) {
+      nodes { nameWithOwner }
     }
   }
 }"""
@@ -91,6 +86,7 @@ class GitHub:
         self.token = token
         self.seen = seen
         self.used = {}
+        self.left = None
         self.local = threading.local()
 
     def request(self, method, path, body=None, etag=None):
@@ -116,6 +112,8 @@ class GitHub:
                 if attempt:
                     raise Failure(f"GitHub is unreachable ({error})") from error
         found = {k.lower(): v for k, v in response.getheaders()}
+        if found.get("x-ratelimit-resource") == "core":
+            self.left = int(found["x-ratelimit-remaining"])
         until = limited_until(response.status, found, int(time.time()))
         if until:
             raise Limited(until)
@@ -144,22 +142,12 @@ class GitHub:
             items += self.page(f"{path}per_page=100&page={number}", key, trim)[1]
         return items
 
-    def repositories(self, now):
-        names, after = [], None
-        while True:
-            body = json.dumps({"query": REPOS_QUERY, "variables": {"after": after}})
-            status, _, data = self.request("POST", "/graphql", body)
-            answer = json.loads(data) if status == 200 else {}
-            if not answer.get("data"):
-                raise Failure("GitHub did not list the repositories")
-            found = answer["data"]["viewer"]["repositories"]
-            for repo in found["nodes"]:
-                recent = now - epoch(repo["pushedAt"]) < RECENT_PUSH
-                if not repo["isArchived"] and (repo["workflows"] or recent):
-                    names.append(repo["nameWithOwner"])
-            if not found["pageInfo"]["hasNextPage"]:
-                return names
-            after = found["pageInfo"]["endCursor"]
+    def repositories(self):
+        status, _, data = self.request("POST", "/graphql", json.dumps({"query": REPOS_QUERY}))
+        answer = json.loads(data) if status == 200 else {}
+        if not answer.get("data"):
+            raise Failure("GitHub did not list the repositories")
+        return [repo["nameWithOwner"] for repo in answer["data"]["viewer"]["repositories"]["nodes"]]
 
     def runs(self, repo, status):
         return self.listing(f"/repos/{repo}/actions/runs?status={status}&", "workflow_runs", trim_run)
@@ -201,29 +189,36 @@ def order(jobs):
     return sorted(jobs, key=lambda j: (SYSTEMS.index(j["system"]), not j["running"], j["since"], j["id"]))
 
 
-def collect(github, repos):
-    """Every active job, and how many repositories could not be read."""
-    failures = []
+def active(github, repo):
+    # A run can change status between the two questions and answer both.
+    runs = {run["id"]: run for status in ("in_progress", "queued") for run in github.runs(repo, status)}
+    found = [entry(repo, run, job) for run in runs.values() for job in github.jobs(repo, run["id"])]
+    return [job for job in found if job]
 
-    def attempt(fn, *args):
-        try:
-            return fn(*args)
-        except Limited:
-            raise
-        except Failure as error:
-            failures.append((args[0], str(error)))
-            return []
 
+def collect(github, known=()):
+    """The repositories, their active jobs, and the repositories that could not be read.
+    The known ones are asked while GitHub is still listing them."""
+    jobs, unread = [], {}
     with ThreadPoolExecutor(WORKERS) as pool:
-        asked = [(repo, status) for repo in repos for status in ("in_progress", "queued")]
-        answers = pool.map(lambda a: attempt(github.runs, *a), asked)
-        # A run can change status between the two questions and answer both.
-        runs = {run["id"]: (repo, run) for (repo, _), found in zip(asked, answers) for run in found}
-        listed = pool.map(lambda r: attempt(github.jobs, r[0], r[1]["id"]), runs.values())
-        found = [entry(repo, run, job) for (repo, run), jobs in zip(runs.values(), listed) for job in jobs]
-    if failures and len({repo for repo, _ in failures}) == len(repos):
-        raise Failure(failures[0][1])
-    return order([job for job in found if job]), sorted({repo for repo, _ in failures})
+        listing = pool.submit(github.repositories)
+        asked = {repo: pool.submit(active, github, repo) for repo in known}
+        try:
+            repos = listing.result()
+            asked.update({repo: pool.submit(active, github, repo) for repo in repos if repo not in asked})
+            for repo in repos:
+                try:
+                    jobs += asked[repo].result()
+                except Limited:
+                    raise
+                except Failure as error:
+                    unread[repo] = error
+        except Failure:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+    if repos and len(unread) == len(repos):
+        raise unread[repos[0]]
+    return repos, order(jobs), sorted(unread)
 
 
 def state_file():
@@ -274,17 +269,16 @@ def snapshot():
         raise Limited(state["limited"])
     github = GitHub(token(), state.get("seen", {}))
     try:
-        if now - state.get("repos_at", 0) > REPOS_TTL:
-            state["repos"], state["repos_at"] = github.repositories(now), now
-        jobs, unread = collect(github, state["repos"])
+        repos, jobs, unread = collect(github, state.get("repos", ()))
     except Limited as error:
         state["limited"] = error.until
         save(path, state)
         raise
     # What failed this time keeps its last ETag; what is no longer asked for goes.
     kept = {p: v for p, v in github.seen.items() if any(p.startswith(f"/repos/{repo}/") for repo in unread)}
-    save(path, {"repos": state["repos"], "repos_at": state["repos_at"], "seen": {**kept, **github.used}})
-    return {"at": int(time.time()), "repos": len(state["repos"]), "jobs": jobs, "unread": unread, **slots(jobs, now)}
+    save(path, {"repos": repos, "seen": {**kept, **github.used}})
+    found = {"at": int(time.time()), "repos": len(repos), "jobs": jobs, "unread": unread, "left": github.left}
+    return {**found, **slots(jobs, now)}
 
 
 def slots(jobs, now):

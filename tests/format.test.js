@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { duration, groups, reason } from "../mods/runners/format.js";
+import { duration, groups, interval, reason } from "../mods/runners/format.js";
 
 test("durations", () => {
   assert.deepEqual([-5, 59, 60, 3900, 90000].map(duration), ["<1m", "<1m", "1m", "1h 5m", "1d 1h"]);
@@ -31,4 +31,8 @@ test("the reason for a queue", () => {
   assert.match(reason({ macos: { used: 5, slots: 5 }, starved: false }), /All 5 slots/);
   assert.match(reason({ macos: { used: 1, slots: 5 }, starved: true }), /4 of 5 slots are free/);
   assert.equal(reason({ macos: { used: 1, slots: 5 }, starved: false }), null);
+});
+
+test("checks are spaced out when the rate limit runs low", () => {
+  assert.deepEqual([undefined, { left: null }, { left: 4000 }, { left: 999 }].map(interval), [30, 30, 30, 120]);
 });

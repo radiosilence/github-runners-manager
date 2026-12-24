@@ -31,11 +31,11 @@ Outside Herdr, `mods/runners/collect.py` prints the same list, and `--json` prin
 
 `collect.py` asks each repository for its `in_progress` and `queued` runs, then asks those runs for their jobs. Jobs waiting on an approval or a concurrency group are left out, since they are not waiting for a runner.
 
-Each request carries the `ETag` of the previous answer, and GitHub does not count an unchanged answer (304) against the rate limit. About 90 repositories take 180 requests a check, of which roughly ten count while CI is busy. ETags are kept in `~/.cache/github-runners`; the first check has none and takes about 20 seconds, later ones about 6. The mod uses the collector because `fetch` in a mod does not expose response headers.
+Each request carries the `ETag` of the previous answer, and GitHub does not count an unchanged answer (304) against the rate limit. A check is about 200 requests, of which roughly ten count while CI is busy; only the first, which has no ETags yet, counts in full. They are kept in `~/.cache/github-runners`. The mod uses the collector because `fetch` in a mod does not expose response headers.
 
-The mod checks every 30 seconds while the Herdr window is visible. After a rate limit, nothing is sent until the time GitHub gives.
+The mod checks every 30 seconds while the Herdr window is visible, or every two minutes once fewer than 1,000 requests are left of the account's hourly 5,000, which every tool signed in as you shares. After a rate limit, nothing is sent until the time GitHub gives.
 
-Repositories are those the account owns that are not archived and either have workflow files on the default branch or were pushed to in the last 14 days, so a new repository appears within two minutes.
+It covers the 100 most recently pushed repositories the account owns, leaving out archived ones. A job in an older repository, started by hand or by a schedule, is not seen.
 
 macOS jobs are recognised by label (`macos-*`, `xcode-*`, or a label containing `mac`). Only standard GitHub-hosted labels count towards the five slots. The message that slots are free appears once a macOS job has waited two minutes with fewer than five macOS jobs and fewer than 20 jobs in total running; 20 is the Free plan's total, so on Pro it can be withheld when it would be true.
 
