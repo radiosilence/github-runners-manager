@@ -16,7 +16,7 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
 
@@ -44,7 +44,11 @@ class Failure(Exception):
     """A problem worth showing as is."""
 
 
-class Limited(Failure):
+class Stop(Failure):
+    """A refusal that every further request would meet too."""
+
+
+class Limited(Stop):
     def __init__(self, until):
         self.until = until
         super().__init__(f"GitHub rate limit reached, retrying at {datetime.fromtimestamp(until):%H:%M}")
@@ -87,16 +91,10 @@ class GitHub:
         self.seen = seen
         self.used = {}
         self.left = None
+        self.stopped = None
         self.local = threading.local()
 
-    def request(self, method, path, body=None, etag=None):
-        headers = {
-            "Authorization": f"Bearer {self.token}",
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "python-http-client",
-        }
-        if etag:
-            headers["If-None-Match"] = etag
+    def send(self, method, path, body, headers):
         for attempt in range(2):
             conn = getattr(self.local, "conn", None)
             if conn is None:
@@ -105,21 +103,35 @@ class GitHub:
                 conn.request(method, path, body, headers)
                 response = conn.getresponse()
                 data = response.read()
-                break
+                return response.status, {k.lower(): v for k, v in response.getheaders()}, data
             except (OSError, http.client.HTTPException) as error:
                 conn.close()
                 self.local.conn = None
                 if attempt:
                     raise Failure(f"GitHub is unreachable ({error})") from error
-        found = {k.lower(): v for k, v in response.getheaders()}
+
+    def request(self, method, path, body=None, etag=None):
+        # Requests still queued when GitHub refused one are never sent.
+        if self.stopped:
+            raise self.stopped
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "python-http-client",
+        }
+        if etag:
+            headers["If-None-Match"] = etag
+        status, found, data = self.send(method, path, body, headers)
         if found.get("x-ratelimit-resource") == "core":
             self.left = int(found["x-ratelimit-remaining"])
-        until = limited_until(response.status, found, int(time.time()))
+        until = limited_until(status, found, int(time.time()))
         if until:
-            raise Limited(until)
-        if response.status == 401:
-            raise Failure("GitHub refused the token, run gh auth login")
-        return response.status, found, data
+            self.stopped = Limited(until)
+        elif status == 401:
+            self.stopped = Stop("GitHub refused the token, run gh auth login")
+        if self.stopped:
+            raise self.stopped
+        return status, found, data
 
     def page(self, path, key, trim):
         """One page as [total, items], from memory when GitHub says it is unchanged."""
@@ -189,36 +201,47 @@ def order(jobs):
     return sorted(jobs, key=lambda j: (SYSTEMS.index(j["system"]), not j["running"], j["since"], j["id"]))
 
 
-def active(github, repo):
-    # A run can change status between the two questions and answer both.
-    runs = {run["id"]: run for status in ("in_progress", "queued") for run in github.runs(repo, status)}
-    found = [entry(repo, run, job) for run in runs.values() for job in github.jobs(repo, run["id"])]
-    return [job for job in found if job]
-
-
 def collect(github, known=()):
-    """The repositories, their active jobs, and the repositories that could not be read.
-    The known ones are asked while GitHub is still listing them."""
-    jobs, unread = [], {}
+    """The repositories, their active jobs, and the repositories that could not be read in full.
+    The known ones are asked while GitHub is still listing them, and stand in if it cannot."""
+    repos, jobs, unread, runs, pending = list(known), [], {}, set(), {}
     with ThreadPoolExecutor(WORKERS) as pool:
+
+        def ask(names):
+            for repo in names:
+                for status in ("in_progress", "queued"):
+                    pending[pool.submit(github.runs, repo, status)] = repo, None
+
         listing = pool.submit(github.repositories)
-        asked = {repo: pool.submit(active, github, repo) for repo in known}
-        try:
-            repos = listing.result()
-            asked.update({repo: pool.submit(active, github, repo) for repo in repos if repo not in asked})
-            for repo in repos:
+        pending[listing] = None, None
+        ask(known)
+        while pending:
+            for future in wait(pending, return_when=FIRST_COMPLETED).done:
+                repo, run = pending.pop(future)
                 try:
-                    jobs += asked[repo].result()
-                except Limited:
-                    raise
+                    found = future.result()
                 except Failure as error:
-                    unread[repo] = error
-        except Failure:
-            pool.shutdown(wait=False, cancel_futures=True)
-            raise
-    if repos and len(unread) == len(repos):
+                    if isinstance(error, Stop) or (future is listing and not known):
+                        raise
+                    if repo:
+                        unread[repo] = error
+                    continue
+                if future is listing:
+                    repos = found
+                    ask([name for name in found if name not in known])
+                elif run:
+                    jobs += filter(None, (entry(repo, run, job) for job in found))
+                else:
+                    # A run can change status between the two questions and answer both.
+                    for new in found:
+                        if new["id"] not in runs:
+                            runs.add(new["id"])
+                            pending[pool.submit(github.jobs, repo, new["id"])] = repo, new
+    jobs = [job for job in jobs if job["repo"] in repos]
+    failed = [repo for repo in repos if repo in unread]
+    if repos and not jobs and len(failed) == len(repos):
         raise unread[repos[0]]
-    return repos, order(jobs), sorted(unread)
+    return repos, order(jobs), sorted(failed)
 
 
 def state_file():
@@ -270,27 +293,33 @@ def snapshot():
     github = GitHub(token(), state.get("seen", {}))
     try:
         repos, jobs, unread = collect(github, state.get("repos", ()))
-    except Limited as error:
-        state["limited"] = error.until
+    except Stop as error:
+        state["seen"] = {**github.seen, **github.used}
+        if isinstance(error, Limited):
+            state["limited"] = error.until
+        else:
+            # With no known repositories, the next check starts with a single request.
+            state["repos"] = []
         save(path, state)
         raise
     # What failed this time keeps its last ETag; what is no longer asked for goes.
     kept = {p: v for p, v in github.seen.items() if any(p.startswith(f"/repos/{repo}/") for repo in unread)}
     save(path, {"repos": repos, "seen": {**kept, **github.used}})
     found = {"at": int(time.time()), "repos": len(repos), "jobs": jobs, "unread": unread, "left": github.left}
-    return {**found, **slots(jobs, now)}
+    return {**found, **slots(jobs, now, unread)}
 
 
-def slots(jobs, now):
+def slots(jobs, now, unread=()):
     """How full the account's macOS slots are, and whether the queue is GitHub's:
-    slots are free, yet a job has waited longer than a runner takes to start."""
+    slots are free, yet a job has waited longer than a runner takes to start.
+    A repository that could not be read may hold the slots that look free."""
     ours = [j for j in jobs if j["hosted"]]
     busy = [j for j in ours if j["running"]]
     mac = sum(j["system"] == "macOS" for j in busy)
     late = any(j["system"] == "macOS" and not j["running"] and now - j["since"] > 120 for j in ours)
     return {
         "macos": {"used": mac, "slots": MACOS_SLOTS},
-        "starved": late and mac < MACOS_SLOTS and len(busy) < TOTAL_SLOTS,
+        "starved": not unread and late and mac < MACOS_SLOTS and len(busy) < TOTAL_SLOTS,
     }
 
 

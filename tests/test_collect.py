@@ -1,7 +1,10 @@
 import json
 import sys
+import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "mods" / "runners"))
 import collect
@@ -26,25 +29,25 @@ RUN = {"id": 9, "workflow": "CI", "event": "push", "branch": "main"}
 
 
 class FakeGitHub(collect.GitHub):
-    """Answers from a dict of path to (etag, body), the way api.github.com does."""
+    """Answers from a dict of path to (etag, body), or to a status or exception for a failure."""
 
     def __init__(self, answers, repos=("o/r",), seen=None):
         super().__init__("token", seen or {})
-        self.answers = answers
-        self.repos = list(repos)
-        self.statuses = []
+        nodes = [{"nameWithOwner": repo} for repo in repos]
+        self.answers = {"/graphql": (None, {"data": {"viewer": {"repositories": {"nodes": nodes}}}}), **answers}
+        self.sent = []
 
-    def repositories(self):
-        return self.repos
-
-    def request(self, method, path, body=None, etag=None):
+    def send(self, method, path, body, headers):
         answer = self.answers.get(path, ("empty", {"total_count": 0, "workflow_runs": [], "jobs": []}))
         if isinstance(answer, Exception):
             raise answer
-        now, found = answer
-        status = 304 if etag == now else 200
-        self.statuses.append(status)
-        return status, {"etag": now}, b"" if status == 304 else json.dumps(found).encode()
+        if isinstance(answer, int):
+            self.sent.append((path, answer))
+            return answer, {}, b""
+        etag, found = answer
+        status = 304 if etag and headers.get("If-None-Match") == etag else 200
+        self.sent.append((path, status))
+        return status, {"etag": etag}, b"" if status == 304 else json.dumps(found).encode()
 
 
 def runs_path(repo, status, page=""):
@@ -119,6 +122,9 @@ class Slots(unittest.TestCase):
     def test_self_hosted_queue_is_not_github(self):
         self.assertFalse(collect.slots(self.jobs(0, 600, ("self-hosted", "macOS")), NOW)["starved"])
 
+    def test_an_unread_repository_may_hold_the_slots(self):
+        self.assertFalse(collect.slots(self.jobs(1, 600), NOW, ["o/r"])["starved"])
+
     def test_the_total_limit_also_explains_a_queue(self):
         linux = [{"system": "Linux", "hosted": True, "running": True, "since": NOW}] * 19
         self.assertFalse(collect.slots(self.jobs(1, 600) + linux, NOW)["starved"])
@@ -134,7 +140,7 @@ class Collecting(unittest.TestCase):
         found = collect.collect(first)
         second = FakeGitHub(answers, seen=json.loads(json.dumps(first.used)))
         self.assertEqual(collect.collect(second), found)
-        self.assertEqual((len(found[1]), found[2], set(second.statuses)), (1, [], {304}))
+        self.assertEqual((len(found[1]), found[2], {s for p, s in second.sent if p != "/graphql"}), (1, [], {304}))
 
     def test_a_run_answering_both_questions_counts_once(self):
         answers = {
@@ -178,9 +184,73 @@ class Collecting(unittest.TestCase):
         with self.assertRaises(collect.Failure):
             collect.collect(FakeGitHub({runs_path("o/r", "queued"): collect.Failure("offline")}))
 
-    def test_a_rate_limit_stops_everything(self):
-        with self.assertRaises(collect.Limited):
-            collect.collect(FakeGitHub({runs_path("o/r", "queued"): collect.Limited(NOW)}, ["o/r", "o/s"]))
+    def test_a_failed_run_leaves_the_others(self):
+        answers = {
+            runs_path("o/r", "queued"): ("a", runs(1, 2)),
+            jobs_path("o/r", 1): 502,
+            jobs_path("o/r", 2): ("b", {"total_count": 1, "jobs": [job()]}),
+        }
+        _, found, unread = collect.collect(FakeGitHub(answers))
+        self.assertEqual((len(found), unread), (1, ["o/r"]))
+
+    def test_the_known_repositories_stand_in_for_a_failed_list(self):
+        answers = {
+            "/graphql": 502,
+            runs_path("o/r", "queued"): ("a", runs(9)),
+            jobs_path("o/r", 9): ("b", {"total_count": 1, "jobs": [job()]}),
+        }
+        repos, found, unread = collect.collect(FakeGitHub(answers), known=["o/r"])
+        self.assertEqual((repos, len(found), unread), (["o/r"], 1, []))
+        with self.assertRaises(collect.Failure):
+            collect.collect(FakeGitHub(answers))
+
+    def test_the_runs_of_one_repository_are_read_at_once(self):
+        together = threading.Barrier(4, timeout=5)
+
+        class Slow(FakeGitHub):
+            def send(self, method, path, body, headers):
+                if path.endswith("/jobs?per_page=100"):
+                    together.wait()
+                return super().send(method, path, body, headers)
+
+        collect.collect(Slow({runs_path("o/r", "queued"): ("a", runs(1, 2, 3, 4))}))
+        self.assertFalse(together.broken)
+
+
+class Refusals(unittest.TestCase):
+    known = tuple(f"o/{n}" for n in range(20))
+
+    def test_nothing_is_sent_after_one(self):
+        for status, expected in ((429, collect.Limited), (401, collect.Stop)):
+            github = FakeGitHub({runs_path("o/3", "in_progress"): status}, self.known)
+            with mock.patch.object(collect, "WORKERS", 1), self.assertRaises(expected):
+                collect.collect(github, self.known)
+            self.assertEqual(github.sent[-1], (runs_path("o/3", "in_progress"), status))
+
+    def check(self, state, answers):
+        github = FakeGitHub(answers, self.known, state.get("seen"))
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch.object(collect, "state_file", lambda: Path(folder) / "state.json"),
+            mock.patch.object(collect, "token", lambda: "token"),
+            mock.patch.object(collect, "GitHub", lambda *_: github),
+        ):
+            collect.save(collect.state_file(), state)
+            with self.assertRaises(collect.Stop):
+                collect.snapshot()
+            return github, collect.load(collect.state_file())
+
+    def test_a_refused_token_is_tried_with_one_request_next_time(self):
+        refused = {"/graphql": 401, **{runs_path(repo, "in_progress"): 401 for repo in self.known}}
+        _, state = self.check({"repos": self.known, "seen": {}}, refused)
+        github, _ = self.check(state, refused)
+        self.assertEqual(github.sent, [("/graphql", 401)])
+
+    def test_a_limit_keeps_what_was_read_and_sends_nothing_until_it_ends(self):
+        with mock.patch.object(collect, "WORKERS", 1):
+            _, state = self.check({"repos": self.known}, {runs_path("o/3", "in_progress"): 429})
+        self.assertIn(runs_path("o/0", "queued"), state["seen"])
+        self.assertEqual(self.check(state, {})[0].sent, [])
 
 
 class RateLimits(unittest.TestCase):

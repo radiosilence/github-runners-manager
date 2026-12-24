@@ -33,11 +33,11 @@ Outside Herdr, `mods/runners/collect.py` prints the same list, and `--json` prin
 
 Each request carries the `ETag` of the previous answer, and GitHub does not count an unchanged answer (304) against the rate limit. A check is about 200 requests, of which roughly ten count while CI is busy; only the first, which has no ETags yet, counts in full. They are kept in `~/.cache/github-runners`. The mod uses the collector because `fetch` in a mod does not expose response headers.
 
-The mod checks every 30 seconds while the Herdr window is visible, or every two minutes once fewer than 1,000 requests are left of the account's hourly 5,000, which every tool signed in as you shares. After a rate limit, nothing is sent until the time GitHub gives.
+The mod checks every 30 seconds while the Herdr window is visible, or every two minutes once fewer than 1,000 requests are left of the account's hourly 5,000, which every tool signed in as you shares. After a rate limit, nothing more is sent until the time GitHub gives.
 
 It covers the 100 most recently pushed repositories the account owns, leaving out archived ones. A job in an older repository, started by hand or by a schedule, is not seen.
 
-macOS jobs are recognised by label (`macos-*`, `xcode-*`, or a label containing `mac`). Only standard GitHub-hosted labels count towards the five slots. The message that slots are free appears once a macOS job has waited two minutes with fewer than five macOS jobs and fewer than 20 jobs in total running; 20 is the Free plan's total, so on Pro it can be withheld when it would be true.
+macOS jobs are recognised by label (`macos-*`, `xcode-*`, or a label containing `mac`). Only standard GitHub-hosted labels count towards the five slots. The message that slots are free appears once a macOS job has waited two minutes with fewer than five macOS jobs and fewer than 20 jobs in total running, and never while a repository could not be read; 20 is the Free plan's total, so on Pro it can be withheld when it would be true.
 
 ## Development
 
