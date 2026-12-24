@@ -1,0 +1,5 @@
+{
+  "global": {
+    "alt-shift-r": "mod.open:runners"
+  }
+}

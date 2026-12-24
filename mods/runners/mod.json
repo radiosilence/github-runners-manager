@@ -1,0 +1,7 @@
+{
+  "title": "Runners",
+  "place": "none",
+  "size": 28,
+  "overlay": { "kind": "dialog", "width": 860, "height": 0.7 },
+  "palette": [{ "title": "GitHub runners", "command": "mod.open", "args": { "name": "runners" }, "words": "actions ci jobs macos queue" }]
+}

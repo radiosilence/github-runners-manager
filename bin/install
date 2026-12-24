@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Copies the mod into the Herdr app, then lists the suggested keys from
+# keys.json that are missing or bound to something else.
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+app=${HERDR_APP_HOME:-$HOME/.config/herdr-app}
+dest="$app/mods/runners"
+
+if [[ -d $dest && ! -e $dest/.installed ]]; then
+  echo "$dest exists and was not installed by this repository" >&2
+  exit 1
+fi
+mkdir -p "$dest"
+# The app writes its type files and jsconfig.json into each mod folder.
+rsync -a --delete --exclude '*.d.ts' --exclude jsconfig.json --exclude __pycache__ --exclude .installed "$here/mods/runners/" "$dest/"
+touch "$dest/.installed"
+echo "installed $dest"
+
+command -v jq >/dev/null || exit 0
+keys="$app/keys.json"
+[[ -f $keys ]] || keys=/dev/null
+jq -r --slurpfile mine "$keys" '
+  .global | to_entries[] |
+  ($mine[0].global[.key]? // null) as $have |
+  if $have == .value then empty
+  elif $have == null then "add    \"\(.key)\": \"\(.value)\""
+  else "taken  \(.key) is \"\($have)\", suggested is \"\(.value)\"" end
+' "$here/keys.json"

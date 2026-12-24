@@ -1,0 +1,197 @@
+import json
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "mods" / "runners"))
+import collect
+
+NOW = 1_800_000_000
+
+
+def job(**over):
+    return {
+        "id": 1,
+        "name": "Build",
+        "status": "queued",
+        "labels": ["macos-latest"],
+        "html_url": "https://github.com/o/r/actions/runs/9/job/1",
+        "created_at": "2026-12-24T14:00:00Z",
+        "started_at": "2026-12-24T14:05:00Z",
+        **over,
+    }
+
+
+RUN = {"id": 9, "workflow": "CI", "event": "push", "branch": "main"}
+
+
+class FakeGitHub(collect.GitHub):
+    """Answers from a dict of path to (etag, body), the way api.github.com does."""
+
+    def __init__(self, answers, seen=None):
+        super().__init__("token", seen or {})
+        self.answers = answers
+        self.statuses = []
+
+    def request(self, method, path, body=None, etag=None):
+        answer = self.answers.get(path, ("empty", {"total_count": 0, "workflow_runs": [], "jobs": []}))
+        if isinstance(answer, Exception):
+            raise answer
+        now, found = answer
+        status = 304 if etag == now else 200
+        self.statuses.append(status)
+        return status, {"etag": now}, b"" if status == 304 else json.dumps(found).encode()
+
+
+def runs_path(repo, status, page=""):
+    return f"/repos/{repo}/actions/runs?status={status}&per_page=100{page}"
+
+
+def jobs_path(repo, run, page=""):
+    return f"/repos/{repo}/actions/runs/{run}/jobs?per_page=100{page}"
+
+
+def runs(*ids):
+    found = [{"id": i, "name": "CI", "event": "push", "head_branch": "main"} for i in ids]
+    return {"total_count": len(ids), "workflow_runs": found}
+
+
+class Labels(unittest.TestCase):
+    def test_system(self):
+        for labels, expected in {
+            ("macos-latest",): "macOS",
+            ("xcode-27",): "macOS",
+            ("namespace-profile-mac-large",): "macOS",
+            ("self-hosted", "macOS", "ARM64"): "macOS",
+            ("windows-2025",): "Windows",
+            ("ubuntu-24.04-arm",): "Linux",
+            ("self-hosted", "Linux"): "Linux",
+            ("bigbox",): "Other",
+            (): "Other",
+        }.items():
+            self.assertEqual(collect.system(list(labels)), expected, labels)
+
+    def test_only_standard_runners_take_slots(self):
+        self.assertTrue(collect.hosted(["xcode-27"]))
+        self.assertFalse(collect.hosted(["self-hosted", "macOS"]))
+        self.assertFalse(collect.hosted(["namespace-profile-mac-large"]))
+
+
+class Entries(unittest.TestCase):
+    def test_running_counts_from_start_and_queued_from_creation(self):
+        running = collect.entry("o/r", RUN, job(status="in_progress"))
+        queued = collect.entry("o/r", RUN, job())
+        self.assertEqual(running["since"] - queued["since"], 300)
+
+    def test_jobs_without_a_claim_on_a_runner_are_left_out(self):
+        for status in ("completed", "waiting", "pending", "requested"):
+            self.assertIsNone(collect.entry("o/r", RUN, job(status=status)))
+
+    def test_macos_first_then_running_then_longest(self):
+        made = [
+            collect.entry("o/r", RUN, job(id=1, labels=["ubuntu-latest"], status="in_progress")),
+            collect.entry("o/r", RUN, job(id=2, created_at="2026-12-24T14:02:00Z")),
+            collect.entry("o/r", RUN, job(id=3)),
+            collect.entry("o/r", RUN, job(id=4, status="in_progress")),
+        ]
+        self.assertEqual([j["id"] for j in collect.order(made)], [4, 3, 2, 1])
+
+
+class Slots(unittest.TestCase):
+    def jobs(self, running, waited, labels=("macos-latest",)):
+        mac = {"system": "macOS", "hosted": collect.hosted(list(labels))}
+        return [{**mac, "running": True, "since": NOW}] * running + [{**mac, "running": False, "since": NOW - waited}]
+
+    def test_free_slots_and_an_old_queue_is_github(self):
+        self.assertTrue(collect.slots(self.jobs(1, 600), NOW)["starved"])
+
+    def test_full_slots_are_ours(self):
+        found = collect.slots(self.jobs(5, 600), NOW)
+        self.assertEqual((found["starved"], found["macos"]["used"]), (False, 5))
+
+    def test_a_fresh_queue_is_normal(self):
+        self.assertFalse(collect.slots(self.jobs(1, 30), NOW)["starved"])
+
+    def test_self_hosted_queue_is_not_github(self):
+        self.assertFalse(collect.slots(self.jobs(0, 600, ("self-hosted", "macOS")), NOW)["starved"])
+
+    def test_the_total_limit_also_explains_a_queue(self):
+        linux = [{"system": "Linux", "hosted": True, "running": True, "since": NOW}] * 19
+        self.assertFalse(collect.slots(self.jobs(1, 600) + linux, NOW)["starved"])
+
+
+class Collecting(unittest.TestCase):
+    def test_unchanged_answers_come_from_memory(self):
+        answers = {
+            runs_path("o/r", "queued"): ("a", runs(9)),
+            jobs_path("o/r", 9): ("b", {"total_count": 1, "jobs": [job()]}),
+        }
+        first = FakeGitHub(answers)
+        found, unread = collect.collect(first, ["o/r"])
+        second = FakeGitHub(answers, json.loads(json.dumps(first.used)))
+        self.assertEqual(collect.collect(second, ["o/r"]), (found, unread))
+        self.assertEqual((len(found), unread, set(second.statuses)), (1, [], {304}))
+
+    def test_a_run_answering_both_questions_counts_once(self):
+        answers = {
+            runs_path("o/r", "queued"): ("a", runs(9)),
+            runs_path("o/r", "in_progress"): ("a", runs(9)),
+            jobs_path("o/r", 9): ("b", {"total_count": 1, "jobs": [job()]}),
+        }
+        self.assertEqual(len(collect.collect(FakeGitHub(answers), ["o/r"])[0]), 1)
+
+    def test_every_page_of_a_big_matrix(self):
+        pages = [[job(id=n) for n in range(start, start + size)] for start, size in ((0, 100), (100, 30))]
+        answers = {
+            runs_path("o/r", "queued"): ("a", runs(9)),
+            jobs_path("o/r", 9): ("b", {"total_count": 130, "jobs": pages[0]}),
+            jobs_path("o/r", 9, "&page=2"): ("c", {"total_count": 130, "jobs": pages[1]}),
+        }
+        self.assertEqual(len(collect.collect(FakeGitHub(answers), ["o/r"])[0]), 130)
+
+    def test_one_unreadable_repository_is_named(self):
+        answers = {
+            runs_path("o/bad", "queued"): collect.Failure("GitHub answered 502"),
+            runs_path("o/r", "queued"): ("a", runs(9)),
+            jobs_path("o/r", 9): ("b", {"total_count": 1, "jobs": [job()]}),
+        }
+        found, unread = collect.collect(FakeGitHub(answers), ["o/bad", "o/r"])
+        self.assertEqual((len(found), unread), (1, ["o/bad"]))
+
+    def test_nothing_readable_is_an_error_and_not_an_empty_list(self):
+        with self.assertRaises(collect.Failure):
+            collect.collect(FakeGitHub({runs_path("o/r", "queued"): collect.Failure("offline")}), ["o/r"])
+
+    def test_a_rate_limit_stops_everything(self):
+        with self.assertRaises(collect.Limited):
+            collect.collect(FakeGitHub({runs_path("o/r", "queued"): collect.Limited(NOW)}), ["o/r", "o/s"])
+
+
+class RateLimits(unittest.TestCase):
+    def test_when_to_try_again(self):
+        for status, headers, expected in [
+            (200, {}, None),
+            (403, {}, None),
+            (403, {"retry-after": "30"}, NOW + 30),
+            (403, {"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(NOW + 900)}, NOW + 900),
+            (429, {}, NOW + 60),
+        ]:
+            self.assertEqual(collect.limited_until(status, headers, NOW), expected)
+
+
+class Table(unittest.TestCase):
+    def test_says_who_and_why(self):
+        jobs = [collect.entry("o/koan", RUN, job(status="in_progress")), collect.entry("o/sando", RUN, job(id=2))]
+        now = jobs[1]["since"] + 3900
+        text = collect.table({"at": now, "repos": 2, "jobs": jobs, "unread": [], **collect.slots(jobs, now)})
+        self.assertIn("macOS: 1 running, 1 queued", text)
+        self.assertIn("4 of 5 slots free: the queue is waiting for GitHub", text)
+        self.assertRegex(text, r"queued +1h 5m +sando +Build +CI, push on main +macos-latest")
+
+    def test_nothing_active(self):
+        snap = {"at": NOW, "repos": 3, "jobs": [], "unread": [], **collect.slots([], NOW)}
+        self.assertEqual(collect.table(snap), "No active jobs in 3 repositories.")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,29 @@
+[tools]
+"npm:oxlint" = "latest"
+"npm:oxfmt" = "latest"
+ruff = "latest"
+
+[tasks.install]
+description = "Copy the mod into the Herdr app and list missing keys"
+run = "bin/install"
+
+[tasks.check]
+description = "Load the installed mod once in herdr-app"
+run = 'herdr-app check "${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods/runners"'
+
+[tasks."test:collector"]
+run = "python3 -m unittest discover -s tests"
+
+[tasks."test:mod"]
+run = "node --test tests/*.test.js"
+
+[tasks.test]
+description = "Run both test suites"
+depends = ["test:*"]
+
+[tasks.lint]
+description = "Lint and check formatting"
+run = ["oxlint mods tests", "oxfmt --check mods tests", "ruff check", "ruff format --check"]
+
+[tasks.fmt]
+run = ["oxfmt mods tests", "ruff format"]
