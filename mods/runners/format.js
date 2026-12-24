@@ -27,6 +27,9 @@ export function groups(jobs) {
   }).filter((g) => g.jobs.length);
 }
 
+/** Seconds between checks: fewer when little is left of the hourly rate limit, which other tools share. */
+export const interval = (snap) => (snap?.left != null && snap.left < 1000 ? 120 : 30);
+
 /** Why macOS jobs are queued, when the snapshot can tell. */
 export function reason(snap) {
   const { used, slots } = snap.macos;
